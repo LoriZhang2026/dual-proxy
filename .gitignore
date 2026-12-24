@@ -1,0 +1,9 @@
+*.key
+*.crt
+*.pem
+proxy_nodes.txt
+nodes.txt
+hy2.json
+xray.json
+private/
+backups/
