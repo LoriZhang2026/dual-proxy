@@ -2,6 +2,9 @@
 *.crt
 *.pem
 proxy_nodes.txt
+dual_proxy_nodes.txt
+legacy-*/
+*.tar
 nodes.txt
 hy2.json
 xray.json

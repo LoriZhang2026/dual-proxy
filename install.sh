@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Revision 1.2. Compatible with existing dual-proxy/1 installations.
+# Revision 1.3. Compatible with existing dual-proxy/1 installations.
 # Debian 12+ / Ubuntu 22.04+, systemd, amd64 / arm64. Save as UTF-8 with LF.
 # Install only on servers you administer. Use a verified complete file.
 set +x
@@ -12,7 +12,8 @@ case "$1" in
     cat <<'HELP'
 双协议安装与维护（使用 root 运行，默认 install）
   bash install.sh install            首次安装或重复检查成功后，在交互终端显示两条节点串码
-  bash install.sh status             只检查状态，不显示节点串码
+  bash install.sh scan               只读检测已有服务、配置及端口，不安装、不显示串码
+  bash install.sh status             检查本项目已安装节点，不显示串码
   bash install.sh backup             创建仅 root 可读的配置备份
   bash install.sh export-links       从已校验的原件重建缺失的节点文件，不显示凭据
   bash install.sh uninstall --yes    自动备份后卸载本脚本管理的服务和配置
@@ -20,12 +21,14 @@ case "$1" in
 首次安装环境变量：
   HY2_PORT=8443  REALITY_PORT=443  NODE_PREFIX=US-SV  PUBLIC_IP=自动检测
   HY2_MASQ_DOMAIN=www.bing.com  REALITY_SNI=www.apple.com  TUNE=1（设为 0 不调内核）
-不会修改云防火墙。发现旧版目录、节点文件或占用的端口时拒绝覆盖。
+发现旧服务或端口冲突时进入菜单。1 共存，2 备份后确认切换，3 查看，0 退出。
+不会修改云防火墙。检测到冲突但没有交互终端时停止，不会自动切换。
 链接含完整凭据。请在可信终端运行，避免录屏或共享屏幕。输出重定向时隐藏串码。
-凭据保存在 /root/proxy_nodes.txt，导入 Hysteria 前请确认客户端强制验证 pinSHA256。
+常规节点文件 /root/proxy_nodes.txt，共存及切换使用 /root/dual_proxy_nodes.txt。
+导入 Hysteria 前请确认客户端强制验证 pinSHA256。
 HELP
     exit 0 ;;
-  install|status|backup|export-links) [[ $# == 1 ]] || { echo "参数错误，参见 --help" >&2; exit 2; } ;;
+  install|scan|status|backup|export-links) [[ $# == 1 ]] || { echo "参数错误，参见 --help" >&2; exit 2; } ;;
   restore) [[ $# == 2 && "${2:-}" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$ ]] || { echo "请指定有效的备份编号，不能留空或传入路径" >&2; exit 2; } ;;
   uninstall) [[ $# == 2 && "${2:-}" == --yes ]] || { echo "卸载须明确指定 uninstall --yes" >&2; exit 2; } ;;
   *) echo "未知参数，参见 --help" >&2; exit 2 ;;
@@ -44,29 +47,20 @@ case "${ID:-}" in
 esac
 case "$(uname -m)" in x86_64|aarch64) ;; *) fail "仅支持 AMD64 / ARM64" ;; esac
 command -v flock >/dev/null || fail "需要 util-linux 中的 flock"
-exec 9>>/run/dual-proxy-installer.lock
-flock -n 9 || fail "已有安装或维护任务正在运行"
+if [[ $1 != scan ]]; then
+    exec 9>>/run/dual-proxy-installer.lock
+    flock -n 9 || fail "已有安装或维护任务正在运行"
+fi
 cd /
-if [[ ( $1 == install || $1 == restore ) && ! -e /opt/dual-proxy && ! -L /opt/dual-proxy ]]; then
-    for path in /etc/hysteria /usr/local/etc/xray /etc/sysctl.d/99-proxy-tuning.conf /root/proxy_nodes.txt; do
-        [[ ! -e $path && ! -L $path ]] || fail "检测到旧版文件 $path，停止安装以保护既有节点"
-    done
-    packages=()
-    python3 -I -c 'import ssl, zipfile, ipaddress, secrets, uuid' >/dev/null 2>&1 || packages+=(python3)
-    for pair in 'ss:iproute2' 'openssl:openssl' 'curl:curl' 'sysctl:procps'; do
-        command -v "${pair%:*}" >/dev/null || packages+=("${pair#*:}")
-    done
-    [[ -s /etc/ssl/certs/ca-certificates.crt ]] || packages+=(ca-certificates)
-    if (( ${#packages[@]} )); then
-        printf '正在安装缺少的系统依赖：%s\n' "${packages[*]}"
-        (umask 022
-         export DEBIAN_FRONTEND=noninteractive
-         apt-get -o APT::Update::Error-Mode=any update -qq
-         apt-get install --no-install-recommends -y "${packages[@]}")
-    fi
-    for path in /opt /var/backups /etc/sysctl.d; do
-        [[ -d $path ]] || install -d -o root -g root -m 0755 "$path"
-    done
+# 在最小化系统上只引导安装检测器所需的 Python。scan 不安装任何依赖。
+if ! python3 -I -c 'import ssl, zipfile, ipaddress, secrets, uuid' >/dev/null 2>&1; then
+    [[ $1 == install || $1 == restore ]] || fail "检测需要 Python 3 标准库，未修改系统"
+    [[ ! -e /opt/dual-proxy && ! -L /opt/dual-proxy ]] || fail "已有安装，缺少 Python 3 标准库"
+    echo "最小化系统缺少检测所需的 Python 3，先从系统源安装 Python 3。"
+    (umask 022
+     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+     apt-get -o APT::Update::Error-Mode=any update -qq
+     apt-get install --no-install-recommends -y python3)
 fi
 command -v python3 >/dev/null || fail "依赖缺失：python3"
 python3 -I -c 'import sys, ssl, zipfile, ipaddress; sys.exit(sys.version_info < (3,10))' || fail "需要完整的 Python 3.10+ 标准库"
@@ -405,8 +399,423 @@ def listeners(proto, port):
     return command("ss", "-Hlnpt" if proto == "tcp" else "-Hlnpu", f"sport = :{port}")
 
 
-def preflight(p):
-    for path in [BASE, LINKS, TUNING, *(Path(s) for s in LEGACY)]:
+# 仅把以下名称准确匹配的独立服务列为可选切换对象。识别与停用分开。
+PRODUCTS = {
+    "Hysteria 2": (("hysteria-server", "hysteria2-server", "hysteria", "hysteria2", "hy2"),
+                   ("/etc/hysteria", "/etc/hysteria2", "/usr/local/etc/hysteria", "/etc/hy2")),
+    "Xray": (("xray", "xray-core"), ("/usr/local/etc/xray", "/etc/xray")),
+    "3X-UI / X-UI": (("x-ui", "3x-ui"), ("/etc/x-ui", "/etc/3x-ui", "/usr/local/x-ui/bin/config.json")),
+    "sing-box": (("sing-box", "singbox"), ("/etc/sing-box", "/usr/local/etc/sing-box")),
+    "V2Ray": (("v2ray",), ("/etc/v2ray", "/usr/local/etc/v2ray")),
+}
+KNOWN = {n + ".service": product for product, (names, _) in PRODUCTS.items() for n in names}
+WEB = {"nginx.service", "apache2.service", "caddy.service", "httpd.service"}
+RESERVED = ("hysteria", "hy2", "xray", "x-ui", "3x-ui", "sing-box", "singbox", "v2ray")
+
+
+def choose_export(p):
+    global LINKS
+    LINKS = LINKS.with_name("dual_proxy_nodes.txt" if p.get("isolated") else "proxy_nodes.txt")
+
+
+def prepare():
+    # 在完成检测并决定继续后才安装本次所需的其余依赖。
+    missing = [pkg for exe, pkg in (("ss", "iproute2"), ("openssl", "openssl"),
+               ("curl", "curl"), ("sysctl", "procps"), ("tar", "tar")) if not shutil.which(exe)]
+    if not Path("/etc/ssl/certs/ca-certificates.crt").is_file():
+        missing.append("ca-certificates")
+    if missing:
+        log("正在安装缺少的系统依赖：" + " ".join(missing))
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l")
+        for args in (["-o", "APT::Update::Error-Mode=any", "update", "-qq"],
+                     ["install", "--no-install-recommends", "-y", *missing]):
+            r = subprocess.run(["apt-get", *args], env=env, umask=0o022, stdin=subprocess.DEVNULL)
+            require(r.returncode == 0, "安装依赖失败，未切换旧服务")
+    for d in (BASE.parent, BACKUPS.parent, TUNING.parent):
+        if not exists(d):
+            d.mkdir(mode=0o755)
+            d.chmod(0o755)
+
+
+def service_info(name):
+    raw = system("show", "--property=Id,LoadState,ActiveState,UnitFileState,MainPID,FragmentPath", name)
+    fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    return dict(name=fields.get("Id", name), load=fields.get("LoadState", "unknown"),
+                active=fields.get("ActiveState", "unknown"), enabled=fields.get("UnitFileState", "unknown"),
+                pid=fields.get("MainPID", "0"), unit=fields.get("FragmentPath", ""))
+
+
+def installed_services():
+    # 同时覆盖正在运行和暂时停止但下次开机会启动的单元。
+    names = set()
+    for action in ("list-unit-files", "list-units"):
+        raw = system(action, "--type=service", "--all", "--no-legend", "--plain")
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            n = line.split()[0]
+            if n in WEB or (re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", n)
+                            and not n.endswith("@.service") and n.lower().startswith(RESERVED)):
+                names.add(n)
+    found = {}
+    for name in sorted(names):
+        info = service_info(name)
+        if info["name"] != name:
+            # 不允许通过别名操作其他服务。
+            info["load"] = "alias"
+        found[name] = info
+    return found
+
+
+def live_names():
+    # 只读取程序名称，不读取命令行、环境变量、密码或面板数据库。
+    programs = set()
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            n = comm.read_text("utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if re.fullmatch(r"[a-zA-Z0-9_.-]{1,32}", n) and n.lower().startswith(RESERVED):
+            programs.add(n)
+    return sorted(programs)
+
+
+def port_info(proto, port):
+    if shutil.which("ss"):
+        return listeners(proto, port)
+    # 精简系统尚未安装 iproute2 时，先只读检查内核套接字表。
+    for suffix in ("", "6"):
+        table = Path("/proc/net") / (proto + suffix)
+        if suffix and not table.exists():
+            continue
+        for row in table.read_text("ascii").splitlines()[1:]:
+            cols = row.split()
+            if len(cols) >= 4 and int(cols[1].split(":")[-1], 16) == port:
+                if proto == "udp" or cols[3] == "0A":
+                    return "busy"
+    return ""
+
+
+def port_label(raw):
+    if not raw:
+        return "空闲"
+    names = sorted(set(re.findall(r'\("([a-zA-Z0-9_.-]+)",pid=', raw)))
+    return "已占用" + (" · " + ", ".join(names) if names else "")
+
+
+def list_proxy_ports():
+    if not shutil.which("ss"):
+        log("  缺少 ss，已从内核套接字表检查目标端口，无法展示进程详情。")
+        return
+    seen = set()
+    for row in command("ss", "-Hlnutp").splitlines():
+        parts = row.split()
+        if len(parts) < 6 or parts[0] not in ("udp", "tcp"):
+            continue
+        port = parts[4].rsplit(":", 1)[-1]
+        if not port.isdecimal():
+            continue
+        for proc, pid in re.findall(r'\("([a-zA-Z0-9_.-]+)",pid=(\d+),', row):
+            if proc.lower().startswith(RESERVED) or proc in ("nginx", "apache2", "caddy", "httpd"):
+                seen.add((proc, pid, parts[0].upper(), int(port)))
+    for name, pid, proto, port in sorted(seen):
+        log(f"  监听进程 {name} (PID {pid}) · {proto} {port}")
+
+
+def known_ports(paths):
+    # 仅作预警。自定义配置、容器端口和运行时覆盖无法从静态文件完全推断。
+    taken = {"udp": set(), "tcp": set()}
+    for base in paths:
+        if base.is_symlink():
+            continue
+        files = [base] if base.is_file() else list(base.glob("*.json")) + list(base.glob("*.y*ml"))
+        for f in files[:100]:
+            try:
+                if f.is_symlink() or not f.is_file() or f.stat().st_size > 2_000_000:
+                    continue
+                s = f.read_text("utf-8")
+                if f.suffix in (".yml", ".yaml"):
+                    for port in re.findall(r"""(?m)^\s*listen\s*:\s*['"]?[^'"\s#]*:(\d{1,5})\b""", s):
+                        taken["udp"].add(int(port))
+                elif f.suffix == ".json":
+                    for port in re.findall(r'"(?:port|listen_port)"\s*:\s*"?(\d{1,5})\b', s):
+                        for proto in taken:
+                            taken[proto].add(int(port))
+            except (OSError, UnicodeError):
+                continue
+    return taken
+
+
+def inventory(p, details=False):
+    services = installed_services()
+    running_names = live_names()
+    configs = {k: [Path(path) for path in dirs if exists(path)]
+               for k, (_, dirs) in PRODUCTS.items()}
+    original = LINKS.with_name("proxy_nodes.txt")
+    extras = [path for path in [original, *(Path(s) for s in LEGACY)] if exists(path)]
+    files = list(dict.fromkeys([d for group in configs.values() for d in group] + extras))
+    ports = {proto: port_info(proto, p[proto]) for proto in ("udp", "tcp")}
+    conflict = bool(files or running_names or any(ports.values()) or
+                    any(n not in WEB or p["tcp"] in (80, 443) for n in services))
+    log("\n========== 服务器环境检测 ==========")
+    if exists(BASE):
+        log("本项目安装目录已存在。检查自身服务请用 status。")
+    for label, (names, _) in PRODUCTS.items():
+        matched = [n for n in services if n.split("@")[0].removesuffix(".service") in names]
+        active = any(services[n]["active"] == "active" for n in matched)
+        if active or any(n in names for n in running_names):
+            state = "运行中"
+        elif matched:
+            state = "检测到服务"
+        elif configs[label]:
+            state = "检测到配置"
+        else:
+            state = "未发现"
+        log(f"  {label:<16} {state}")
+    for proto, raw in ports.items():
+        log(f"  {proto.upper()} {p[proto]:<12} {port_label(raw)}")
+    for n, v in services.items():
+        log(f"  {n} · 运行状态 {v['active']} · 开机设置 {v['enabled']}")
+    if running_names:
+        log("  相关进程：" + ", ".join(running_names))
+    if files:
+        log("  已有路径：" + "、".join(str(f) for f in files))
+    protected = known_ports(files)
+    if details or conflict:
+        for proto, nums in protected.items():
+            if nums:
+                log(f"  配置中可能预留的 {proto.upper()} 端口：" +
+                    ", ".join(str(x) for x in sorted(nums)[:30]))
+        log("  检测范围为常见路径、服务和本机端口，不能识别所有容器及自定义配置。")
+    if details:
+        list_proxy_ports()
+        for n in UNITS:
+            log(f"  {n} · " + ("运行中" if system("is-active", "--quiet", n, check=False) else "未运行"))
+    return dict(conflict=conflict, services=services, configs=configs, files=files,
+                ports=ports, protected=protected)
+
+
+def ask(prompt):
+    # 脚本和 Python 均可能从管道读取源码，所有选择必须来自用户的控制终端。
+    require(sys.stdout.isatty(), "检测到已有路径、服务或端口已被占用。请使用交互式 SSH 终端，未进行安装")
+    try:
+        with open("/dev/tty", "r", encoding="utf-8") as tty:
+            print(prompt, end="", flush=True)
+            answer = tty.readline()
+            require(answer != "", "终端输入已关闭，停止安装")
+            return answer.strip()
+    except OSError:
+        raise Problem("没有可用的控制终端，已停止。可先运行 bash install.sh scan") from None
+
+
+def new_port(proto, p, taken):
+    avoid = set(taken[proto]) | {p[proto], 443, 8443}
+    suggestion = next((i for i in range(18443 if proto == "udp" else 14443,
+                                       18543 if proto == "udp" else 14543)
+                       if i not in avoid and not port_info(proto, i)), None)
+    for _ in range(10):
+        hint = f"，回车使用 {suggestion}" if suggestion else ""
+        s = ask(f"新 {proto.upper()} 端口（1–65535{hint}，0 退出）：")
+        if s == "0":
+            return None
+        if not s and suggestion:
+            s = str(suggestion)
+        if re.fullmatch(r"[1-9][0-9]{0,4}", s) and 1 <= int(s) <= 65535:
+            port = int(s)
+            if port not in avoid and not port_info(proto, port):
+                return port
+        warn("端口无效、与原端口相同、已占用或被旧配置预留，请换一个")
+    raise Problem("未收到可用端口，取消安装")
+
+
+def menu(p, report):
+    if not report["conflict"]:
+        return {"mode": "fresh"}
+    while True:
+        log("\n[1] 保留旧节点，另选端口共存（推荐）\n[2] 备份旧配置，确认后停用选定的旧服务并重新安装"
+            "\n[3] 查看服务及端口状态\n[0] 退出，保持原状")
+        choice = ask("请选择 [0]：")
+        if choice in ("", "0"):
+            return None
+        if choice == "3":
+            report = inventory(p, details=True)
+            continue
+        if choice == "1":
+            new = {}
+            for proto in ("udp", "tcp"):
+                port = new_port(proto, p, report["protected"])
+                if port is None:
+                    return None
+                new[proto] = port
+            p.update(new)
+            p["isolated"] = True
+            log(f"共存安装使用 UDP {p['udp']} 和 TCP {p['tcp']}，不会停止旧服务或调整内核参数")
+            return {"mode": "coexist"}
+        if choice == "2":
+            plan = switch_plan(report)
+            if plan:
+                p["isolated"] = True
+                return plan
+            continue
+        warn("请输入 0、1、2 或 3")
+
+def switch_plan(report):
+    candidates = {}
+    for n, v in report["services"].items():
+        if (n in KNOWN and v["name"] == n and v["load"] == "loaded"
+                and v["enabled"] in ("enabled", "disabled")
+                and v["active"] in ("active", "inactive", "failed")
+                and (v["active"] == "active" or v["enabled"] == "enabled")
+                and any(not d.is_symlink() and (d.is_file() or (d.is_dir() and any(d.iterdir())))
+                        for d in report["configs"][KNOWN[n]])):
+            candidates[n] = v
+    selected = {}
+    if candidates:
+        log("仅停用所选服务。选中面板会中断面板和它管理的所有节点。")
+        for i, n in enumerate(candidates, 1):
+            log(f"  {i}. {n}")
+        raw = ask("输入服务编号（多项用空格分隔，0 返回）：")
+        if raw in ("", "0"):
+            return None
+        for k in raw.split():
+            if not re.fullmatch(r"[1-9][0-9]?", k) or int(k) > len(candidates):
+                warn("编号无效，未作更改")
+                return None
+            n = list(candidates)[int(k)-1]
+            selected[n] = candidates[n]
+    elif not report["files"] or report["services"] or any(report["ports"].values()) or live_names():
+        warn("没有可安全接管的常规服务及其配置。不会停止未知进程、网站或容器，请选 1 共存")
+        return None
+    paths = []
+    for n, v in selected.items():
+        paths.extend(report["configs"][KNOWN[n]])
+        fragment = Path(v["unit"])
+        require(fragment.is_absolute() and fragment.name == n and fragment.is_file(),
+                f"无法核实 {n} 的服务文件，请选择共存")
+        paths.append(fragment)
+        for folder in (UNITDIR, fragment.parent):
+            dropin = folder / (n + ".d")
+            if exists(dropin):
+                paths.append(dropin)
+    if not selected:
+        paths = list(report["files"])
+    else:
+        paths.extend(d for d in report["files"] if d.name in ("proxy_nodes.txt", "99-proxy-tuning.conf"))
+    # 不按端口杀进程。只允许由所选旧单元本身占据安装端口。
+    for proto, raw in report["ports"].items():
+        if raw and not selected_owns(raw, selected):
+            warn(f"{proto.upper()} 端口占用者并非所选服务的主进程，未作更改。请选 1 共存")
+            return None
+    return dict(mode="replace", selected=selected, paths=list(dict.fromkeys(paths)))
+
+
+def selected_owns(raw, selected):
+    allowed = {item["pid"] for item in selected.values()
+               if item["active"] == "active" and item["pid"].isdecimal() and int(item["pid"]) > 1}
+    for row in raw.splitlines():
+        pids = set(re.findall(r"\bpid=(\d+),", row))
+        if not pids or not pids <= allowed:
+            return False
+    return bool(raw.strip())
+
+
+def verify_selected(plan):
+    for name, info in plan["selected"].items():
+        require(name in KNOWN and service_info(name) == info,
+                f"{name} 状态在检测后发生变化，取消切换，请重新检查")
+
+
+def legacy_backup(plan):
+    verify_selected(plan)
+    paths = plan["paths"]
+    require(paths and all(d.is_absolute() and not d.is_symlink() and (d.is_file() or d.is_dir())
+                          for d in paths), "旧配置含符号链接或路径已改变，未停用旧服务")
+    if not exists(BACKUPS):
+        BACKUPS.mkdir(mode=0o700)
+    safe_dir(BACKUPS, private=True)
+    root = BACKUPS / (time.strftime("legacy-%Y%m%d-%H%M%S-") + secrets.token_hex(4))
+    root.mkdir(mode=0o700)
+    archive = root / "legacy.tar"
+    path_args = [str(d.relative_to(d.anchor)) for d in paths]
+    # GNU tar 默认不跟随目录中的符号链接。备份失败或源文件改变时禁止停服。
+    command("tar", "--create", "--file", archive, "--directory=/", "--", *path_args, timeout=240)
+    archive.chmod(0o600)
+    require(archive.stat().st_size > 0, "旧服务备份为空，未停用旧服务")
+    command("tar", "--compare", "--file", archive, "--directory=/", timeout=240)
+    checksum = digest(archive)
+    write(root / "manifest.json", encode(dict(services=plan["selected"], paths=path_args, sha256=checksum)))
+    write(root / "SHA256SUMS", checksum + "  legacy.tar\n")
+    instructions = ["旧配置保留在原位。请先卸载新服务，确认旧端口空闲，再按需恢复原服务。"]
+    for n, v in plan["selected"].items():
+        if v["enabled"] == "enabled":
+            instructions.append("sudo systemctl enable " + n)
+        if v["active"] == "active":
+            instructions.append("sudo systemctl start " + n)
+    write(root / "恢复说明.txt", "\n".join(instructions) + "\n")
+    plan["archive"] = archive
+    plan["digest"] = checksum
+    log(f"已备份并比对旧配置：{root}")
+    log("备份范围：" + "、".join(str(p) for p in paths))
+    log("仅备份列出的本地路径，目录内符号链接的目标、外部数据库和自定义路径需单独保留。")
+    log("将停止并取消自启：" + ("、".join(plan["selected"]) or "无，仅保留旧配置并新装"))
+    log("新安装将生成新串码。旧服务的程序、配置和节点文件均保留，旧连接可能中断。")
+    return ask("确认切换请输入 REPLACE，其他输入取消并保留备份：") == "REPLACE"
+
+
+def restore_services(touched):
+    for name, v in reversed(touched):
+        try:
+            if v["enabled"] == "enabled" and not system("is-enabled", "--quiet", name, check=False):
+                system("enable", name)
+            if v["active"] == "active" and not system("is-active", "--quiet", name, check=False):
+                system("start", name)
+            after = service_info(name)
+            require(after["enabled"] == v["enabled"] and
+                    (after["active"] == "active") == (v["active"] == "active"), "旧服务状态未恢复")
+            log(f"已恢复 {name} 原运行和自启状态")
+        except Exception:
+            warn(f"{name} 未能完全恢复，请查看旧备份目录中的恢复说明.txt")
+
+
+def switch_and_publish(stage, p, m, plan):
+    if plan["mode"] != "replace":
+        publish(stage, p, m)
+        return True
+    if not legacy_backup(plan):
+        log("切换已取消，原服务未停用")
+        return False
+    verify_selected(plan)
+    archive = plan["archive"]
+    require(digest(archive) == plan["digest"], "旧备份校验失败，未停用旧服务")
+    command("tar", "--compare", "--file", archive, "--directory=/", timeout=240)
+    verify_selected(plan)
+    preflight(p, plan["selected"])
+    touched = []
+    try:
+        for name, v in plan["selected"].items():
+            touched.append((name, v))
+            if v["active"] == "active":
+                system("stop", name)
+            if v["enabled"] == "enabled":
+                system("disable", name)
+            now = service_info(name)
+            require(now["active"] in ("inactive", "failed") and now["enabled"] == "disabled",
+                    f"{name} 仍在运行或未取消自启，停止切换")
+        preflight(p)
+        publish(stage, p, m)
+    except BaseException:
+        warn(f"切换失败，尝试恢复旧服务。备份目录：{archive.parent}")
+        restore_services(touched)
+        raise
+    log(f"旧配置保留在原处。需要恢复时请查看 {archive.parent}/恢复说明.txt")
+    return True
+
+
+def preflight(p, selected=None):
+    blocked = [BASE, LINKS]
+    if not p.get("isolated"):
+        blocked.extend([TUNING, *(Path(s) for s in LEGACY)])
+    for path in blocked:
         require(not exists(path), f"发现已有路径 {path}，为保护旧节点已停止，未覆盖")
     for u in UNITS:
         for path in [UNITDIR / u, UNITDIR / (u + ".d"), UNITDIR / "multi-user.target.wants" / u]:
@@ -415,7 +824,9 @@ def preflight(p):
         require(state == "not-found", f"systemd 中已存在 {u}，已停止")
     for proto in ("udp", "tcp"):
         port = p[proto]
-        require(not listeners(proto, port), f"{proto.upper()} {port} 已被占用，未停止任何现有服务")
+        raw = listeners(proto, port)
+        require(not raw or (selected and selected_owns(raw, selected)),
+                f"{proto.upper()} {port} 已被占用，无法使用所选端口")
     for path in (BASE.parent, LINKS.parent, UNITDIR, BACKUPS.parent, TUNING.parent):
         safe_dir(path)
     if exists(BACKUPS):
@@ -580,6 +991,7 @@ def check_install():
         regular(UNITDIR / name)
         require((UNITDIR / name).read_text("utf-8") == unit(name), f"{name} 已改变，拒绝覆盖")
     require(hashes(PRIV) == m["sha256"], "配置发生变化，原文件已保留。请核对备份")
+    choose_export(read(PRIV / "profile.json"))
     if exists(LINKS):
         verify_export(m)
     return m
@@ -636,6 +1048,8 @@ def status():
     for key, (_, expected) in m["tuning"].items():
         if sysget(key) != expected:
             warn(f"{key} 当前值与安装时不同")
+    if p.get("isolated"):
+        log("独立安装，未更改系统网络参数或原节点文件")
     if "PUBLIC_IP" in os.environ and os.getenv("PUBLIC_IP") != p["ip"]:
         warn("传入的 PUBLIC_IP 与原链接不同。重复运行不会重写节点地址")
     if any(k in os.environ for k in ("HY2_PORT", "REALITY_PORT", "REALITY_SNI", "HY2_MASQ_DOMAIN", "NODE_PREFIX", "TUNE")):
@@ -654,11 +1068,21 @@ def install(token=None):
         require(token is None, "恢复前请先备份并卸载当前版本，禁止覆盖式恢复")
         log("检测到已有目录，仅执行完整性及健康检查，不更新版本或重置凭据")
         status()
-        return
+        return True
     require(os.getenv("TUNE", "1") in ("0", "1"), "TUNE 只能为 0 或 1")
     src = source(token) if token is not None else None
     p = read(src / "profile.json") if src else options()
-    preflight(p)
+    choose_export(p)
+    if src:
+        plan = {"mode": "restore"}
+    else:
+        plan = menu(p, inventory(p))
+        if plan is None:
+            log("已退出，未安装新服务或修改原节点")
+            return False
+    choose_export(p)
+    prepare()
+    preflight(p, plan.get("selected"))
     if src:
         require(addr(p["ip"]), "备份的 IPv4 无效")
         log(f"将恢复备份的 IP、端口和原凭据，IP 为 {p['ip']}")
@@ -683,15 +1107,17 @@ def install(token=None):
         m = {"format": MARK, "sha256": hashes(private), "tuning": {},
              "bin": {n: digest(stage / n) for n in ("xray", "hysteria")}}
         write(private / "state.json", encode(m))
-        preflight(p)
+        preflight(p, plan.get("selected"))
         stage.chmod(0o755)
-        publish(stage, p, m)
+        if not switch_and_publish(stage, p, m, plan):
+            return False
     log(f"安装完成。请核对云安全组及系统防火墙：UDP {p['udp']}，TCP {p['tcp']}。")
     log(f"只在可信终端用 sudo cat {LINKS} 查看节点。请确认客户端强制校验 pinSHA256。")
+    return True
 
 
 def publish(stage, p, m):
-    # 只操作本次确实创建的文件。旧版安装在 preflight 阶段即退出。
+    # 标记本次实际创建的文件，失败时不清理其他安装的路径。
     created = []
     started = False
     stage.rename(BASE)
@@ -705,7 +1131,8 @@ def publish(stage, p, m):
         health(p)
         write(LINKS, (PRIV / "nodes.txt").read_bytes())
         created.append(LINKS)
-        tune(m["tuning"])
+        if not p.get("isolated"):
+            tune(m["tuning"])
         write(PRIV / "state.json", encode(m), replace=True)
         check_install()
         verify_export(m)
@@ -758,6 +1185,8 @@ def uninstall():
         (BASE / n).unlink()
     BASE.rmdir()
     log(f"已卸载本脚本管理的服务和文件，保留配置备份。原机恢复：bash install.sh restore {token}")
+    if any(BACKUPS.glob("legacy-*/manifest.json")):
+        log(f"旧服务未自动启用。切回原服务前，请核对 {BACKUPS}/legacy-*/恢复说明.txt")
 
 
 def interrupted(signum, frame):
@@ -768,8 +1197,14 @@ def main(args):
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGHUP, interrupted)
     if args == ["install"]:
-        install()
-        show_install_links()
+        if install():
+            show_install_links()
+    elif args == ["scan"]:
+        p = options()
+        if exists(BASE):
+            m = check_install()
+            p = read(PRIV / "profile.json")
+        inventory(p, details=True)
     elif args == ["status"]:
         status()
     elif args == ["export-links"]:
